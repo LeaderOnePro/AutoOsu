@@ -1,9 +1,6 @@
+.venv/
 osu_dataset/
-.DS_Store
 __pycache__/
 wandb/
 outputs/
-tests/
-checkpoints/convstack/
-checkpoints/control/
-checkpoints/default/
+checkpoints/runs/
