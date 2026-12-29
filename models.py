@@ -69,7 +69,7 @@ class OsuModel(nn.Module):
         np_in = torch.cat([conv_outs, bp_emb, bn_emb, diff_proj], dim=-1)
         np_out, _ = self.np_gru(np_in)
         np_proj_1_out = self.gelu(self.np_proj_1(np_out))
-        np_pred = self.sigmoid(self.np_proj_2(np_proj_1_out)).squeeze()
+        np_pred = self.sigmoid(self.np_proj_2(np_proj_1_out)).squeeze(-1)
 
         return conv_outs, bp_emb, bn_emb, diff_proj, np_proj_1_out, np_pred
 
@@ -94,9 +94,11 @@ class OsuModel(nn.Module):
             specs, beat_phases, beat_nums, difficulties)
 
         ns_pre_proj = self.gelu(self.ns_pre_proj(np_proj_1_out))
-        out = torch.zeros([specs.shape[0], specs.shape[2]])
-        action_emb = self.action_emb(torch.zeros([specs.shape[0], 1], dtype=torch.long))
-        last_hidden = torch.zeros([2, specs.shape[0], 256])
+        out = torch.zeros([specs.shape[0], specs.shape[2]], device=specs.device)
+        action_emb = self.action_emb(
+            torch.zeros([specs.shape[0], 1], dtype=torch.long, device=specs.device))
+        last_hidden = torch.zeros(
+            [self.ns_num_layers, specs.shape[0], self.ns_hidden_size], device=specs.device)
         ns_in = torch.cat([conv_outs, ns_pre_proj, bp_emb, bn_emb, diff_proj], dim=-1)
 
         for i in range(specs.shape[2]):
@@ -107,7 +109,7 @@ class OsuModel(nn.Module):
             ns_pred = ns_logit.argmax(dim=-1)
             out[:, i] = ns_pred
             action_emb = self.action_emb(ns_pred)
-            
+
         return out
     
 class OsuModelNpPred(OsuModel):
@@ -150,11 +152,12 @@ class OsuModelNpPred(OsuModel):
         conv_outs, bp_emb, bn_emb, diff_proj, _, np_pred = self.np_forward(
             specs, beat_phases, beat_nums, difficulties)
 
-        # ns_pre_proj = self.gelu(self.ns_pre_proj(np_proj_1_out))
         ns_pre_proj = self.ns_pre_proj(np_pred.unsqueeze(-1))
-        out = torch.zeros([specs.shape[0], specs.shape[2]])
-        action_emb = self.action_emb(torch.zeros([specs.shape[0], 1], dtype=torch.long))
-        last_hidden = torch.zeros([2, specs.shape[0], 256])
+        out = torch.zeros([specs.shape[0], specs.shape[2]], device=specs.device)
+        action_emb = self.action_emb(
+            torch.zeros([specs.shape[0], 1], dtype=torch.long, device=specs.device))
+        last_hidden = torch.zeros(
+            [self.ns_num_layers, specs.shape[0], self.ns_hidden_size], device=specs.device)
         ns_in = torch.cat([conv_outs, ns_pre_proj, bp_emb, bn_emb, diff_proj], dim=-1)
 
         for i in range(specs.shape[2]):
@@ -165,7 +168,7 @@ class OsuModelNpPred(OsuModel):
             ns_pred = ns_logit.argmax(dim=-1)
             out[:, i] = ns_pred
             action_emb = self.action_emb(ns_pred)
-            
+
         return out
 
 
@@ -265,16 +268,18 @@ class ControlModel(nn.Module):
         ns_proj_1_out = self.gelu(self.ns_proj_1(ns_out))
         ns_logit = self.ns_proj_2(ns_proj_1_out)
 
-        return np_pred.squeeze(), ns_logit
+        return np_pred.squeeze(-1), ns_logit
 
     def infer(self, specs, beat_phases, beat_nums, difficulties):
         _, bp_emb, bn_emb, diff_proj, _, np_pred = self.np_forward(
             specs, beat_phases, beat_nums, difficulties)
 
         ns_pre_proj = self.gelu(self.ns_pre_proj(np_pred))
-        out = torch.zeros([specs.shape[0], specs.shape[2]])
-        action_emb = self.action_emb(torch.zeros([specs.shape[0], 1], dtype=torch.long))
-        last_hidden = torch.zeros([2, specs.shape[0], 256])
+        out = torch.zeros([specs.shape[0], specs.shape[2]], device=specs.device)
+        action_emb = self.action_emb(
+            torch.zeros([specs.shape[0], 1], dtype=torch.long, device=specs.device))
+        last_hidden = torch.zeros(
+            [self.ns_num_layers, specs.shape[0], self.ns_hidden_size], device=specs.device)
         ns_in = torch.cat([ns_pre_proj, bp_emb, bn_emb, diff_proj], dim=-1)
 
         for i in range(specs.shape[2]):
@@ -285,5 +290,5 @@ class ControlModel(nn.Module):
             ns_pred = ns_logit.argmax(dim=-1)
             out[:, i] = ns_pred
             action_emb = self.action_emb(ns_pred)
-            
+
         return out

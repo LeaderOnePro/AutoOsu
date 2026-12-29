@@ -1,176 +1,183 @@
+import zipfile
+from pathlib import Path
+
+import hydra
 import torch
 import torchaudio
-from pathlib import Path
-import shutil
-import zipfile
-from models import OsuModel, ControlModel
-from convert import BeatmapConverter
-from utils import index_to_combination
-import hydra
 
-DEV = 'cpu'
-# if torch.cuda.is_available():
-#     DEV = 'cuda'
-# else:
-#     print('Warning: Model running on CPU.')
+from convert import BeatmapConverter
+from models import ControlModel, OsuModel, OsuModelNpPred
+from utils import index_to_combination
+
+MODEL_CLASSES = {
+    'default': OsuModel,
+    'control': ControlModel,
+    'np_pred': OsuModelNpPred,
+}
+
+
+def build_beatmap_lines(out, beat_length, offset):
+    """Decode model tokens (4^4 key combinations per 10ms step) into .osu hit object lines."""
+    beatmap = []
+    for i, token in enumerate(out):
+        token = int(token.item())
+        if token > 0:
+            keys = index_to_combination(token, 4)
+            beatmap.append((i * 10, keys))
+
+    beatmap_str_list = []
+    long = [False, False, False, False]
+    long_start = [[] for _ in range(4)]
+    long_end = [[] for _ in range(4)]
+
+    for time, keys in beatmap:
+        for key, token in enumerate(keys):
+            if token <= 0:
+                continue
+            xpos = 64 + key * 128
+            if token == 2:
+                long_start[key].append(len(beatmap_str_list))
+                beatmap_str_list.append(f'{xpos},192,{time},128,2,')
+                long[key] = True
+            elif token == 3 and long[key]:
+                long_end[key].append(time)
+                long[key] = False
+            else:
+                beatmap_str_list.append(f'{xpos},192,{time},1,0,0:0:0:0:')
+
+    for key in range(4):
+        for i, line_num in enumerate(long_start[key]):
+            if len(long_end[key]) <= i:
+                print(f'\nWarning: Long note start / end mismatch on key {key}. Converting to normal note.')
+                split = beatmap_str_list[line_num].split(',')
+                beatmap_str_list[line_num] = f'{split[0]},{split[1]},{split[2]},1,0,0:0:0:0:'
+                continue
+            endtime = long_end[key][i]
+            beatmap_str_list[line_num] = f'{beatmap_str_list[line_num]}{endtime}:0:0:0:0:'
+
+    return beatmap_str_list
+
 
 @hydra.main(version_base=None, config_path='.', config_name='inference_config')
 def main(config):
-    converter = BeatmapConverter(None, None, None, None)
-    if config.model == 'default':
-        model = OsuModel(config.hyperparams)
-    elif config.model == 'control':
-        model = ControlModel(config.hyperparams)
-    
-    print(f'Loading checkpoint {config.checkpoint}...', end='')
-    model.load_state_dict(torch.load(Path(config.checkpoint))['model_state_dict'])
-    model.to(DEV)
-    print('Done.')
+    if config.model not in MODEL_CLASSES:
+        raise ValueError(f'Unknown model "{config.model}". Choose from {list(MODEL_CLASSES)}')
 
-    beat_length = 60000 / config.bpm
-    audio_fn = Path(config.audio_fn)
-    print(f'Converting {audio_fn.name}...', end='')
+    if config.device == 'auto':
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    else:
+        device = config.device
+    print(f'Device: {device}')
+
+    model = MODEL_CLASSES[config.model](config.hyperparams)
+    ckpt_path = Path(config.checkpoint)
+    print(f'Loading checkpoint {ckpt_path}...')
+    checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.to(device)
+    model.eval()
+
+    beat_length = 60000.0 / float(config.bpm)
+    audio_fn = Path(config.audio_fn).expanduser().resolve()
+    if not audio_fn.exists():
+        raise FileNotFoundError(f'Audio file not found: {audio_fn}')
+
+    print(f'Converting {audio_fn.name} (BPM={config.bpm}, offset={config.offset}ms, difficulty={config.difficulty})...')
     y, sr = torchaudio.load(audio_fn)
     y = y.mean(dim=0)
     if sr != 44100:
         y = torchaudio.functional.resample(y, sr, 44100)
+
+    converter = BeatmapConverter(None, None, None, None)
     specs, beat_phase, beat_num = converter.convert_audio(y, config.offset, beat_length)
-    print('Done.')
 
-    diff = torch.FloatTensor([config.difficulty]).expand(beat_phase.shape[0]).unsqueeze(-1)
-    specs = specs.unsqueeze(0).to(DEV)
-    beat_phase = beat_phase.unsqueeze(0).to(DEV)
-    beat_num = beat_num.unsqueeze(0).to(DEV)
-    diff = diff.unsqueeze(0).to(DEV)
+    T = specs.shape[1]
+    specs = specs.unsqueeze(0).to(device)
+    beat_phase = beat_phase.unsqueeze(0).to(device)
+    beat_num = beat_num.unsqueeze(0).to(device)
+    diff = torch.full((1, T, 1), float(config.difficulty), device=device)
 
-    print('Generating beatmap...', end='')
-    model.eval()
+    print('Generating beatmap...')
     with torch.inference_mode():
-        out = model.infer(specs, beat_phase, beat_num, diff).squeeze()
+        out = model.infer(specs, beat_phase, beat_num, diff).squeeze(0).cpu()
     print('Done.')
 
-    print('Writing beatmap...', end='')
-    beatmap = []
-    for i, token in enumerate(out):
-        if token.item() > 0:
-            key0, key1, key2, key3 = index_to_combination(token.item(), 4)
-            beatmap.append([i * 10, key0, key1, key2, key3])
+    beatmap_str_list = build_beatmap_lines(out, beat_length, config.offset)
 
-    beatmap_str_list = []
-    long = [False, False, False, False]
-    long_start = [[], [], [], []]
-    long_end = [[], [], [], []]
-    line_num = 0
+    # Write .osu and package directly into .osz without touching working-dir audio files
+    output_dir = Path(config.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    title = str(config.output_title)
+    version = str(config.output_version)
 
-    for action in beatmap:
-        time = action[0]
-        keys = action[1:]
-        for key, token in enumerate(keys):
-            if token > 0:
-                xpos = 64 + key * 128
-                if token == 2:
-                    long_start[key].append(line_num)
-                    beatmap_str_list.append(f'{xpos},192,{time},128,2,')
-                    long[key] = True
-                    line_num += 1
-                elif token == 3 and long[key] == True:
-                    long_end[key].append(time)
-                    long[key] = False
-                else:
-                    beatmap_str_list.append(f'{xpos},192,{time},1,0,0:0:0:0:')
-                    line_num += 1
+    osu_name = f'AutoOsu - {title} [{version}].osu'
+    bg_arcname = 'autoosu-background.png'
+    zip_name = f'AutoOsu - {title} - {version}.osz'
+    zip_path = output_dir / zip_name
 
-    for start_key, l in enumerate(long_start):
-        for i, line_num in enumerate(l):
-            if len(long_end[start_key]) <= i:
-                print('\nWarning: Long note start / end mismatch. Converting to normal note.')
-                split = beatmap_str_list[line_num].split(',')
-                beatmap_str_list[line_num] = f'{split[0]},{split[1]},{split[2]},1,0,0:0:0:0:'
-                continue
-            endtime = long_end[start_key][i]
-            beatmap_str_list[line_num] = f'{beatmap_str_list[line_num]}{endtime}:0:0:0:0:'
+    osu_content = '\n'.join([
+        'osu file format v14',
+        '',
+        '[General]',
+        f'AudioFilename: {audio_fn.name}',
+        'AudioLeadIn: 0',
+        'PreviewTime: -1',
+        'Countdown: 0',
+        'SampleSet: Normal',
+        'StackLeniency: 0.7',
+        'Mode: 3',
+        'LetterboxInBreaks: 0',
+        'SpecialStyle: 0',
+        'WidescreenStoryboard: 1',
+        '',
+        '[Editor]',
+        'DistanceSpacing: 0.8',
+        'BeatDivisor: 1',
+        'GridSize: 32',
+        'TimelineZoom: 1',
+        '',
+        '[Metadata]',
+        f'Title:{title}',
+        f'TitleUnicode:{title}',
+        f'Artist:{config.output_artist}',
+        f'ArtistUnicode:{config.output_artist}',
+        'Creator:AutoOsu',
+        f'Version:{version}',
+        'Source:',
+        'Tags:AutoOsu',
+        'BeatmapID:0',
+        'BeatmapSetID:-1',
+        '',
+        '[Difficulty]',
+        'HPDrainRate:5',
+        'CircleSize:4',
+        'OverallDifficulty:5',
+        'ApproachRate:5',
+        'SliderMultiplier:1.4',
+        'SliderTickRate:1',
+        '',
+        '[Events]',
+        '//Background and Video events',
+        f'0,0,"{bg_arcname}",0,0',
+        '//Break Periods',
+        '',
+        '[TimingPoints]',
+        f'{config.offset},{beat_length},4,2,1,40,1,0',
+        '',
+        '[HitObjects]',
+        *beatmap_str_list,
+        '',
+    ])
 
-    # Copy resources to temporary workspace
-    temp_workspace = Path('./')
-    copied_audio_fn = temp_workspace / audio_fn.name
-    shutil.copy(audio_fn, copied_audio_fn)
-    bg_fn = Path('resources/autoosu-background.png')
-    copied_bg_fn = temp_workspace / 'background.png'
-    shutil.copy(bg_fn, copied_bg_fn)
+    bg_fn = Path(__file__).resolve().parent / 'resources' / 'autoosu-background.png'
+    with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zipf:
+        zipf.writestr(osu_name, osu_content)
+        zipf.write(audio_fn, arcname=audio_fn.name)
+        zipf.write(bg_fn, arcname=bg_arcname)
 
-    # Write osu file
-    osu_file = temp_workspace / f'AutoOsu - {config.output_title} [{config.output_version}].osu'
-    with open(osu_file, 'w') as f:
-        f.write('osu file format v14\n')
-        f.write('\n')
-        f.write('[General]\n')
-        f.write(f'AudioFilename: {copied_audio_fn.name}\n')
-        f.write('AudioLeadIn: 0\n')
-        f.write('PreviewTime: -1\n')
-        f.write('Countdown: 0\n')
-        f.write('SampleSet: Normal\n')
-        f.write('StackLeniency: 0.7\n')
-        f.write('Mode: 3\n')
-        f.write('LetterboxInBreaks: 0\n')
-        f.write('SpecialStyle: 0\n')
-        f.write('WidescreenStoryboard: 1\n')
-        f.write('\n')
-        f.write('[Editor]\n')
-        f.write('DistanceSpacing: 0.8\n')
-        f.write('BeatDivisor: 1\n')
-        f.write('GridSize: 32\n')
-        f.write('TimelineZoom: 1\n')
-        f.write('\n')
-        f.write('[Metadata]\n')
-        f.write(f'Title:{config.output_title}\n')
-        f.write(f'TitleUnicode:{config.output_title}\n')
-        f.write('Artist:AutoOsu\n')
-        f.write('ArtistUnicode:AutoOsu\n')
-        f.write('Creator:AutoOsu\n')
-        f.write(f'Version:{config.output_version}\n')
-        f.write('Source:\n')
-        f.write('Tags:\n')
-        f.write('BeatmapID:0\n')
-        f.write('BeatmapSetID:-1\n')
-        f.write('\n')
-        f.write('[Difficulty]\n')
-        f.write('HPDrainRate:5\n')
-        f.write('CircleSize:4\n')
-        f.write('OverallDifficulty:5\n')
-        f.write('ApproachRate:5\n')
-        f.write('SliderMultiplier:1.4\n')
-        f.write('SliderTickRate:1\n')
-        f.write('\n')
-        f.write('[Events]\n')
-        f.write('//Background and Video events\n')
-        f.write('0,0,"background.png",0,0\n')
-        f.write('//Break Periods\n')
-        f.write('//Storyboard Layer 0 (Background)\n')
-        f.write('//Storyboard Layer 1 (Fail)\n')
-        f.write('//Storyboard Layer 2 (Pass)\n')
-        f.write('//Storyboard Layer 3 (Foreground)\n')
-        f.write('//Storyboard Layer 4 (Overlay)\n')
-        f.write('//Storyboard Sound Samples\n')
-        f.write('\n')
-        f.write('[TimingPoints]\n')
-        f.write(f'{config.offset},{beat_length},4,2,1,40,1,0\n')
-        f.write('\n')
-        f.write('[HitObjects]\n')
-        f.write('\n'.join(beatmap_str_list))
+    print(f'Generated {len(beatmap_str_list)} hit objects (onset frames: {int((out > 0).sum())}).')
+    print(f'Saved to {zip_path.resolve()}')
 
-    # Zip files
-    zip_fn = Path(f'AutoOsu - {config.output_title}.zip')
-    with zipfile.ZipFile(zip_fn, 'w') as zipf:
-        zipf.write(osu_file)
-        zipf.write(copied_audio_fn)
-        zipf.write(copied_bg_fn)
-
-    zip_fn.rename(zip_fn.with_suffix('.osz'))
-    osu_file.unlink()
-    copied_audio_fn.unlink()
-    copied_bg_fn.unlink()
-    print('Done.')
-    print(f'Generated {len(beatmap_str_list)} hit objects.')
 
 if __name__ == '__main__':
     main()
