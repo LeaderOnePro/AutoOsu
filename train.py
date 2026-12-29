@@ -6,7 +6,6 @@ from torcheval.metrics.functional import perplexity
 from tqdm import tqdm
 import hydra
 from omegaconf import DictConfig, OmegaConf
-import wandb
 from dataset import OsuDataset, collate
 from models import OsuModel, ControlModel, OsuModelNpPred
 from loss import binary_focal_loss, multi_focal_loss
@@ -27,7 +26,7 @@ class Trainer():
         self.valid_loader = valid_loader
         self.device = device
         self.checkpoint_path = Path(experiment_config.checkpoint_path)
-        self.checkpoint_path.mkdir(exist_ok=True)
+        self.checkpoint_path.mkdir(parents=True, exist_ok=True)
         self.np_fl_gamma = hyperparams.np_fl_gamma
         self.np_fl_weight = hyperparams.np_fl_weight
         self.ns_fl_gamma = hyperparams.ns_fl_gamma
@@ -56,6 +55,7 @@ class Trainer():
 
     def run(self, experiment_config, hyperparams):
         if experiment_config.log_to_wandb:
+            import wandb
             wandb.init(project='AutoOsu',
                        name=experiment_config.run_name, config=hyperparams)
 
