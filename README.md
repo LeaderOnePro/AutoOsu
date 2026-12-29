@@ -13,16 +13,13 @@ source .venv/bin/activate
 .venv/bin/python infer.py
 ```
 
-## 预训练权重说明
-
-原仓库的 `checkpoints/` 文件名与实际内容不完全对应，已整理如下：
+## 预训练权重
 
 | 文件 | `--model` 值 | 说明 |
 |---|---|---|
 | `checkpoints/default_epoch179.pt` | `default` | `OsuModel`，epoch 179（原 `osu_model_v1.pt`） |
-| `checkpoints/default_epoch113.pt` | `default` | `OsuModel`，epoch 113（原 `osu_model_v2.pt`，文件名 v2 有误导性） |
-| `checkpoints/control_epoch179.pt` | `control` | `ControlModel`，epoch 179（对照实验：NS 阶段不看音频特征） |
-| `checkpoints/np_pred_epoch179.pt` | `np_pred` | `OsuModelNpPred`，epoch 179（从 git 提交 `f5332bd` 恢复，NS 阶段只看 NP 概率） |
+
+本 Fork 仅保留主模型权重；原仓库的 `default_epoch113`、`control`、`np_pred` 权重已移除（`models.py` 中仍保留 `ControlModel` / `OsuModelNpPred` 代码，可自行训练）。
 
 ## 推理生成谱面
 

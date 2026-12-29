@@ -1,10 +1,10 @@
 experiment_config:
-  model: np_pred # default | control | np_pred
+  model: default # default | control | np_pred
   train: False
   validate: True
   beatmap_dir: osu_dataset/beatmap/4keys/
   audio_dir: osu_dataset/audio/
-  load_checkpoint: checkpoints/np_pred_epoch179.pt # null to train from scratch
+  load_checkpoint: checkpoints/default_epoch179.pt # null to train from scratch
   save_checkpoint: False
   checkpoint_path: checkpoints/runs
   log_to_wandb: False
